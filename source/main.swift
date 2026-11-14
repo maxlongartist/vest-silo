@@ -297,7 +297,6 @@ struct AppearanceView: View {
                     NSApp.terminate(nil)
                 }
             }
-
         }
         .padding(20)
         .frame(width: 410)
@@ -473,7 +472,7 @@ final class IslandController: NSObject, NSApplicationDelegate, WKScriptMessageHa
 
     @objc func showSettings() {
         if settingsPanel == nil {
-            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 410, height: 320),
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 410, height: 510),
                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
             panel.title = "Vest Silo Settings"
             panel.isReleasedWhenClosed = false
