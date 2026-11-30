@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import SwiftUI
 import WebKit
 
@@ -414,6 +415,9 @@ final class IslandController: NSObject, NSApplicationDelegate, WKScriptMessageHa
     private var settingsPanel: NSPanel?
     private var webWindow: NSWindow?
     private var syncTimer: Timer?
+    private let vestURL = URL(string: "https://next.vestmarkets.com/trade/BTC-PERP")!
+    private let logger = Logger(subsystem: "local.vest.island.standalone", category: "Sync")
+    private var webUnavailable = false
     private var lastRecovery: Date?
     private var recoveryAttempts = 0
     private var lastLiveUpdate: Date?
@@ -437,6 +441,9 @@ final class IslandController: NSObject, NSApplicationDelegate, WKScriptMessageHa
         let connect = NSMenuItem(title: "Connect to Vest…", action: #selector(showVest), keyEquivalent: "")
         connect.target = self
         menu.addItem(connect)
+        let refresh = NSMenuItem(title: "Refresh Vest data", action: #selector(refreshVest), keyEquivalent: "")
+        refresh.target = self
+        menu.addItem(refresh)
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: "")
         settings.target = self
         menu.addItem(settings)
@@ -445,6 +452,8 @@ final class IslandController: NSObject, NSApplicationDelegate, WKScriptMessageHa
         statusItem?.button?.title = "Vest Silo"
         statusItem?.menu = menu
 
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(checkVestAfterWake), name: NSWorkspace.didWakeNotification, object: nil)
         rebuild()
         model.refresh()
         if CommandLine.arguments.contains("--connect") {
@@ -485,45 +494,73 @@ final class IslandController: NSObject, NSApplicationDelegate, WKScriptMessageHa
         webWindow.makeKeyAndOrderFront(nil)
     }
 
+    @objc private func refreshVest() {
+        if let web = webWindow?.contentView as? WKWebView {
+            _ = recoverVest(web, userRequested: true)
+        } else {
+            prepareVest()
+        }
+    }
+
+    @objc private func checkVestAfterWake(_ notification: Notification) {
+        syncVest()
+    }
+
     private func prepareVest() {
-        guard !model.demo else { return }
-        if webWindow == nil {
-            let configuration = WKWebViewConfiguration()
-            configuration.mediaTypesRequiringUserActionForPlayback = .all
-            guard let id = UUID(uuidString: "BF4F6ED6-7F13-4499-A6C5-BB421C929633"),
-                let url = Bundle.main.url(forResource: "session", withExtension: "js"),
-                let script = try? String(contentsOf: url, encoding: .utf8) else { return }
-            if #available(macOS 14.0, *) {
-                configuration.websiteDataStore = .init(forIdentifier: id)
-            } else {
-                configuration.websiteDataStore = .nonPersistent()
-            }
-            configuration.userContentController.add(self, name: "islandSnapshot")
-            configuration.userContentController.addUserScript(.init(source: script,
-                injectionTime: .atDocumentStart, forMainFrameOnly: true))
-            let web = WKWebView(frame: .zero, configuration: configuration)
-            web.navigationDelegate = self
-            let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1100, height: 740),
-                styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
-            window.title = "Connect to Vest"
-            window.isReleasedWhenClosed = false
-            window.contentView = web
-            window.center()
-            webWindow = window
-            syncStartedAt = Date()
-            let timer = Timer(timeInterval: 5, repeats: true) { [weak self, weak web] _ in
-                guard let self, let web else { return }
-                if (self.needsRecovery || self.updateMissing), self.recoverVest(web) { return }
-                web.evaluateJavaScript("window.dispatchEvent(new Event('vest-silo-refresh'))", completionHandler: nil)
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            syncTimer = timer
-            if let url = URL(string: "https://next.vestmarkets.com/trade/BTC-PERP") {
-                // Suspend playback before Vest can start audio in the embedded browser.
-                web.setAllMediaPlaybackSuspended(true, completionHandler: { [weak web] in
-                    web?.load(URLRequest(url: url))
-                })
-            }
+        guard !model.demo, webWindow == nil,
+              let id = UUID(uuidString: "BF4F6ED6-7F13-4499-A6C5-BB421C929633") else { return }
+        let store: WKWebsiteDataStore
+        if #available(macOS 14.0, *) {
+            store = .init(forIdentifier: id)
+        } else {
+            store = .nonPersistent()
+        }
+        guard let web = makeVestView(store: store) else { return }
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: 1100, height: 740),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+        window.title = "Connect to Vest"
+        window.isReleasedWhenClosed = false
+        window.contentView = web
+        window.center()
+        webWindow = window
+        syncStartedAt = Date()
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in self?.syncVest() }
+        RunLoop.main.add(timer, forMode: .common)
+        syncTimer = timer
+        loadVest(web)
+    }
+
+    private func makeVestView(store: WKWebsiteDataStore) -> WKWebView? {
+        guard let url = Bundle.main.url(forResource: "session", withExtension: "js"),
+              let script = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = store
+        configuration.mediaTypesRequiringUserActionForPlayback = .all
+        configuration.userContentController.add(self, name: "islandSnapshot")
+        configuration.userContentController.addUserScript(.init(source: script,
+            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        let web = WKWebView(frame: .zero, configuration: configuration)
+        web.navigationDelegate = self
+        return web
+    }
+
+    private func loadVest(_ web: WKWebView) {
+        // Mute WebKit before loading Vest, including after a process restart.
+        web.setAllMediaPlaybackSuspended(true, completionHandler: { [weak self, weak web] in
+            guard let self, let web, self.webWindow?.contentView === web else { return }
+            self.recoveryNavigation = web.load(URLRequest(url: self.vestURL))
+        })
+    }
+
+    private func syncVest() {
+        guard let web = webWindow?.contentView as? WKWebView else { return }
+        if (needsRecovery || updateMissing), recoverVest(web) { return }
+        guard !web.isLoading else { return }
+        web.evaluateJavaScript("window.dispatchEvent(new Event('vest-silo-refresh'))") { [weak self, weak web] _, error in
+            guard let self, let web, self.webWindow?.contentView === web,
+                  let error = error as NSError?, error.domain == WKError.errorDomain,
+                  error.code == WKError.Code.webContentProcessTerminated.rawValue else { return }
+            self.webViewWebContentProcessDidTerminate(web)
         }
     }
 
@@ -531,17 +568,35 @@ final class IslandController: NSObject, NSApplicationDelegate, WKScriptMessageHa
         let retryIntervals: [TimeInterval] = [30, 60, 120, 240, 300]
         let delay = retryIntervals[min(max(0, recoveryAttempts - 1), retryIntervals.count - 1)]
         let retryAllowed = lastRecovery.map { Date().timeIntervalSince($0) >= delay } ?? true
-        guard !web.isLoading, userRequested || retryAllowed,
-            web.url?.scheme == "https", web.url?.host == "next.vestmarkets.com" else { return false }
-        // Let Vest restore its own login. Avoid reloading in front of someone signing in.
-        guard userRequested || webWindow?.isVisible == false else { return false }
+        guard let webWindow, webWindow.contentView === web,
+              userRequested || (retryAllowed && !webWindow.isVisible) else { return false }
+        let replace = webUnavailable || web.isLoading || web.url?.host != vestURL.host || recoveryAttempts > 0
+        if replace {
+            guard let replacement = makeVestView(store: web.configuration.websiteDataStore) else { return false }
+            web.navigationDelegate = nil
+            web.stopLoading()
+            web.configuration.userContentController.removeScriptMessageHandler(forName: "islandSnapshot")
+            webWindow.contentView = replacement
+            webUnavailable = false
+            logger.notice("Rebuilding Vest web view for sync recovery")
+            loadVest(replacement)
+        } else if let navigation = web.reload() {
+            recoveryNavigation = navigation
+            logger.notice("Reloading Vest for sync recovery")
+        } else {
+            webUnavailable = true
+            return false
+        }
         lastRecovery = Date()
         recoveryAttempts = min(recoveryAttempts + 1, retryIntervals.count)
-        recoveryNavigation = web.reload()
-        return recoveryNavigation != nil
+        model.receive(Snapshot(state: "reconnecting", at: nil, accounts: nil, positions: nil))
+        return true
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webWindow?.contentView === webView else { return }
+        logger.notice("Vest web content process terminated")
+        webUnavailable = true
         needsRecovery = true
         model.receive(Snapshot(state: "reconnecting", at: nil, accounts: nil, positions: nil))
         _ = recoverVest(webView)
@@ -549,12 +604,14 @@ final class IslandController: NSObject, NSApplicationDelegate, WKScriptMessageHa
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         let origin = message.frameInfo.securityOrigin
-        guard message.frameInfo.isMainFrame, origin.protocol == "https", origin.host == "next.vestmarkets.com",
+        guard message.webView === webWindow?.contentView, message.frameInfo.isMainFrame, origin.protocol == "https", origin.host == "next.vestmarkets.com",
             let text = message.body as? String, let data = text.data(using: .utf8),
             data.count < 262_144, let next = try? JSONDecoder().decode(Snapshot.self, from: data),
             ["live", "error", "disconnected", "reconnecting"].contains(next.state),
             next.state != "live" || (next.accounts != nil && next.positions != nil) else { return }
         if next.state == "live" {
+            if lastLiveUpdate == nil || recoveryAttempts > 0 { logger.notice("Received fresh Vest position snapshot") }
+            webUnavailable = false
             UserDefaults.standard.set(true, forKey: "restoresVestSession")
             lastLiveUpdate = Date()
             recoveryAttempts = 0
