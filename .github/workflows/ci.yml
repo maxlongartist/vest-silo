@@ -1,0 +1,13 @@
+name: CI
+on:
+  push:
+  pull_request:
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Typecheck Swift source
+        run: swiftc -typecheck source/main.swift
+      - name: Syntax-check WebKit session script
+        run: node --check source/session.js
